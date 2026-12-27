@@ -9,9 +9,9 @@ import bot
 
 class TestSizing(unittest.TestCase):
     def test_target_pct_band(self):
-        self.assertGreaterEqual(bot.target_pct(0.58), 0.02)
-        self.assertLessEqual(bot.target_pct(0.80), 0.03)
-        self.assertLessEqual(bot.target_pct(0.58), 0.021)
+        self.assertAlmostEqual(bot.target_pct(0.55), 0.02, places=3)
+        self.assertAlmostEqual(bot.target_pct(0.82), 0.03, places=3)
+        self.assertLessEqual(bot.target_pct(0.56), 0.025)
         self.assertGreaterEqual(bot.target_pct(0.80), 0.029)
 
     def test_target_pct_clamp(self):
@@ -55,6 +55,18 @@ class TestCandidateFilter(unittest.TestCase):
         self.assertFalse(bot.candidate_ok(0.70, pi.end_ts, now, pi))
         pi2 = bot.PolyInfo(token="t", end_ts=now + 5 * 86400, volume=50000, bid=0.69, ask=0.75, mid=0.72, liquidity=0, name="x", market_slug="s")
         self.assertFalse(bot.candidate_ok(0.72, pi2.end_ts, now, pi2))  # spread > 0.03
+
+
+class TestPacing(unittest.TestCase):
+    def test_last_rebalance_attr(self):
+        bs = bot.BotState()
+        self.assertTrue(hasattr(bs, "last_rebalance_ts"))
+        self.assertTrue(hasattr(bs, "last_trim"))
+
+    def test_cancel_signature(self):
+        import inspect
+        sig = inspect.signature(bot.cancel_stale_orders)
+        self.assertIn("guard_cycle", sig.parameters)
 
 
 class TestTagFormat(unittest.TestCase):
@@ -102,22 +114,24 @@ class TestGuards(unittest.TestCase):
 
 class TestForeignCwdMain(unittest.TestCase):
     def test_main_copy(self):
-        import subprocess, tempfile
+        import subprocess, tempfile, shutil
         tmp = Path(tempfile.mkdtemp())
+        work = tmp / "work"
+        work.mkdir()
         out = tmp / "out"
         out.mkdir()
         src_dir = Path(__file__).resolve().parent
-        # place PREDICTED.json
-        (src_dir / "PREDICTED.json").write_text('{"handle":"h"}')
+        shutil.copyfile(src_dir / "main.py", work / "main.py")
+        shutil.copyfile(src_dir / "PREDICTED.json", work / "PREDICTED.json")
         subprocess.run(
-            [sys.executable, "-P", "-s", str(src_dir / "main.py")],
+            [sys.executable, "-P", "-s", str(work / "main.py")],
             cwd="/tmp",
-            env={**os.environ, "MAKEFUN_BOT_DIR": str(src_dir), "MAKEFUN_OUTPUT_DIR": str(out)},
+            env={**os.environ, "MAKEFUN_BOT_DIR": str(work), "MAKEFUN_OUTPUT_DIR": str(out)},
             check=True,
         )
         dst = out / "PREDICTED.json"
         self.assertTrue(dst.exists())
-        self.assertEqual(dst.read_text(), '{"handle":"h"}')
+        self.assertEqual(dst.read_text(), (work / "PREDICTED.json").read_text())
         # mode 0644
         self.assertEqual(oct(dst.stat().st_mode & 0o777), "0o644")
 

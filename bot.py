@@ -40,8 +40,8 @@ FLATTEN_START_BEFORE = 12 * 3600
 FLATTEN_COMPLETE_BEFORE = 1 * 3600
 FILL_ASSURANCE_START = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc).timestamp()
 
-MIN_FAVORITE = 0.58
-MAX_FAVORITE = 0.80
+MIN_FAVORITE = 0.55
+MAX_FAVORITE = 0.82
 AVOID_HIGH = 0.85
 LONGSHOT = 0.50
 NEW_ENTRY_MIN_HOURS = 72
@@ -52,8 +52,8 @@ MAX_THEME = 3
 MAX_NEW_PER_DAY = 2
 ROUNDTRIP_NOTIONAL = 300.0
 ROUNDTRIP_COOLDOWN = 2 * 3600
-MIN_VOLUME = 10000.0
-MAX_SPREAD = 0.03
+MIN_VOLUME = 3000.0
+MAX_SPREAD = 0.04
 TARGET_PCT_MIN = 2.0
 TARGET_PCT_MAX = 3.0
 GROSS_CAP_FRAC = 0.20
@@ -108,6 +108,8 @@ class BotState:
     fills_estimate: int = 0
     last_roundtrip: float = 0.0
     pending_roundtrips: list = field(default_factory=list)
+    last_rebalance_ts: float = 0.0
+    last_trim: dict = field(default_factory=dict)
     # prices cache
     prices: dict = field(default_factory=dict)
     tokens: dict = field(default_factory=dict)
@@ -347,7 +349,8 @@ def poly_info_from_cache(bs: BotState, sym: str) -> PolyInfo | None:
 # ---------------------------------------------------------------------------
 def target_pct(price: float) -> float:
     # returns fraction of equity
-    raw = 2.0 + 1.25 * (price - MIN_FAVORITE) / (MAX_FAVORITE - MIN_FAVORITE)
+    width = MAX_FAVORITE - MIN_FAVORITE
+    raw = 2.0 + (1.0 / width) * (price - MIN_FAVORITE)
     raw = max(TARGET_PCT_MIN, min(TARGET_PCT_MAX, raw))
     return raw / 100.0
 
@@ -566,6 +569,7 @@ def run_cycle(bs: BotState, base_url: str, api_key: str, dry_run: bool = False) 
     # stand-down check
     now = time.time()
     stand_down = now < bs.stand_down_until
+    guard_fired = False
 
     # guards
     if guard_daily_loss(equity, bs.day_start_equity):
@@ -573,24 +577,28 @@ def run_cycle(bs: BotState, base_url: str, api_key: str, dry_run: bool = False) 
         flatten_all(bs, base_url, api_key, positions, pos_qty_text, dry_run)
         bs.stand_down_until = max(bs.stand_down_until, _end_of_utc_day(now))
         stand_down = True
+        guard_fired = True
     if guard_profit_lock(equity, bs.day_start_equity, bs.day_peak_equity):
         log("GUARD profit lock - flatten all")
         flatten_all(bs, base_url, api_key, positions, pos_qty_text, dry_run)
         bs.stand_down_until = max(bs.stand_down_until, _end_of_utc_day(now))
         stand_down = True
+        guard_fired = True
     if guard_peak_drawdown(equity, bs.all_time_peak):
         log("GUARD peak drawdown - flatten all")
         flatten_all(bs, base_url, api_key, positions, pos_qty_text, dry_run)
         bs.stand_down_until = max(bs.stand_down_until, now + 12 * 3600)
         stand_down = True
+        guard_fired = True
     if deadline_flatten(now):
         log("GUARD deadline flatten")
         flatten_all(bs, base_url, api_key, positions, pos_qty_text, dry_run)
         bs.stand_down_until = max(bs.stand_down_until, DEADLINE)
         stand_down = True
+        guard_fired = True
 
     # cancel stale open tagged orders before rebalance
-    cancel_stale_orders(base_url, api_key, bs, dry_run)
+    cancel_stale_orders(base_url, api_key, bs, dry_run, guard_cycle=guard_fired or deadline_flatten(now))
 
     # fetch instruments
     try:
@@ -659,6 +667,7 @@ def run_cycle(bs: BotState, base_url: str, api_key: str, dry_run: bool = False) 
     fill_assurance(bs, base_url, api_key, equity, poly_map, manage_list, positions, dry_run)
 
     # management + rebalance
+    rebalance_ok = (time.time() - float(bs.last_rebalance_ts or 0.0)) >= 600
     for sym in manage_list:
         q = positions.get(sym, 0.0)
         pi = poly_map.get(sym)
@@ -679,11 +688,12 @@ def run_cycle(bs: BotState, base_url: str, api_key: str, dry_run: bool = False) 
                 positions[sym] = 0.0
                 continue
             if price >= 0.90:
-                # sell half
-                half = q / 2.0
-                sell_qty = floor_qty(half)
-                if float(sell_qty) > 0:
-                    place_sell(bs, base_url, api_key, sym, sell_qty, dry_run)
+                if time.time() - float(bs.last_trim.get(sym, 0.0)) >= 6 * 3600:
+                    half = q / 2.0
+                    sell_qty = floor_qty(half)
+                    if float(sell_qty) > 0:
+                        place_sell(bs, base_url, api_key, sym, sell_qty, dry_run)
+                        bs.last_trim[sym] = time.time()
             if price <= entry_avg - 0.14 or price <= 0.42:
                 sell_all(bs, base_url, api_key, sym, pos_qty_text.get(sym, floor_qty(q)), dry_run)
                 positions[sym] = 0.0
@@ -697,6 +707,8 @@ def run_cycle(bs: BotState, base_url: str, api_key: str, dry_run: bool = False) 
         if stand_down:
             continue
         if deadline_no_new(now):
+            continue
+        if not rebalance_ok:
             continue
         if sym not in bs.universe:
             continue
@@ -731,6 +743,8 @@ def run_cycle(bs: BotState, base_url: str, api_key: str, dry_run: bool = False) 
             tag_id = tag(bs)
             payload = build_buy_payload(sym, clip, price, tag_id)
             place_order(bs, base_url, api_key, payload, dry_run)
+            if not dry_run:
+                time.sleep(1)
             remaining -= clip
             total_mv += clip
             # update entry avg approx
@@ -738,6 +752,8 @@ def run_cycle(bs: BotState, base_url: str, api_key: str, dry_run: bool = False) 
                 bs.entries[sym] = {"entry_avg": price, "qty": q}
             bs.entries[sym]["entry_avg"] = (bs.entries[sym].get("entry_avg", price) * q + price * (clip / price)) / (q + clip / price) if (q + clip / price) > 0 else price
 
+    if rebalance_ok and not stand_down and not deadline_no_new(now):
+        bs.last_rebalance_ts = time.time()
     save_state(bs)
     write_heartbeat(bs, equity, manage_list)
     log(f"cycle done equity={equity} universe={len(bs.universe)}")
@@ -791,14 +807,14 @@ def place_order(bs: BotState, base_url: str, api_key: str, payload: dict, dry_ru
         receipt = resp.get("receipt") if isinstance(resp.get("receipt"), dict) else {}
         status = order.get("status", "accepted")
         filled = float(order.get("filled_qty") or 0.0)
-        if filled > 0:
+        if filled > 0 or status in ("filled", "partially_filled"):
             bs.fills_estimate += 1
         log(f"order {payload.get('client_order_id')} {payload.get('side')} {payload.get('symbol')} status={status} filled={filled}")
     except Exception as exc:
         log(f"order refused: {payload.get('client_order_id')} {exc}", "WARN")
 
 
-def cancel_stale_orders(base_url, api_key, bs, dry_run):
+def cancel_stale_orders(base_url, api_key, bs, dry_run, guard_cycle: bool = False):
     try:
         page = api_json(base_url, api_key, "/v1/orders?limit=200")
     except Exception as exc:
@@ -814,6 +830,17 @@ def cancel_stale_orders(base_url, api_key, bs, dry_run):
         if not cid.startswith(f"mf1.{bs.commit8}."):
             continue
         if status in ("filled", "cancelled", "rejected", "expired"):
+            continue
+        # age check
+        ts_field = o.get("accepted_at") or o.get("created_at") or o.get("updated_at")
+        if ts_field and not guard_cycle:
+            try:
+                age = time.time() - datetime.fromisoformat(str(ts_field).replace("Z", "+00:00")).timestamp()
+            except Exception:
+                age = 0.0
+            if age < 600:
+                continue
+        if not ts_field and not guard_cycle:
             continue
         if dry_run:
             log(f"DRY_RUN cancel {oid}")
