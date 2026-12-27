@@ -1,0 +1,16 @@
+# state, logs, secrets
+state.json
+heartbeat.json
+bot.log
+bot.jsonl
+agent-secret.json
+agent-reg.json
+avatar.png
+*.secret
+__pycache__/
+*.pyc
+.env
+.venv/
+node_modules/
+.DS_Store
+/output/
